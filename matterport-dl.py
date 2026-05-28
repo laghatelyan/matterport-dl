@@ -36,8 +36,8 @@ if sys.platform == "win32":
 
 
 BASE_MATTERPORTDL_DIR = pathlib.Path(__file__).resolve().parent
-MAX_CONCURRENT_REQUESTS = 20  # cffi will make sure no more than this many curl workers are used at once
-MAX_CONCURRENT_TASKS = 64  # while we could theoretically leave this unbound just relying on MAX_CONCURRENT_REQESTS there is little reason to spawn a million tasks at once
+MAX_CONCURRENT_REQUESTS = 8  # cffi will make sure no more than this many curl workers are used at once
+MAX_CONCURRENT_TASKS = 16  # while we could theoretically leave this unbound just relying on MAX_CONCURRENT_REQESTS there is little reason to spawn a million tasks at once
 
 # Matterport uses various access keys for a page, when the primary key doesnt work we try some other ones,  note a single model can have 1400+ unique access keys not sure which matter vs not
 accesskeys = []
@@ -201,6 +201,9 @@ async def downloadFile(type, shouldExist, url, file, post_data=None, always_down
         reqId = logUrlDownloadStart(type, file, url, "", shouldExist)
         try:
             response = await OUR_SESSION.get(url)
+            # print(url)
+            # print("___---___---___")
+            # print(response.headers)
             response.raise_for_status()  # Raise an exception if the response has an error status code
             async with aiofiles.open(file, "wb") as f:
                 await f.write(response.content)
@@ -336,7 +339,7 @@ async def getNewAccessUrl(pageid, accessurl, asset):
 
         pattern = r'window\.MP_PREFETCHED_MODELDATA\s*=\s*parseJSON\("(.*)"\)'
         match = re.search(pattern, base_page_text.encode("utf-8", errors="ignore").decode("unicode-escape"))
-
+        # print(match.group(1))
         if match:
             data = json.loads(match.group(1))
             if asset == "meshes":
@@ -457,11 +460,15 @@ async def setAccessURLs(pageid):
     try:
         with open("api/mp/models/graph_GetModelDetails.json", "r", encoding="UTF-8") as f:
             filejson = json.load(f)
-            accesskeys.append(filejson["data"]["model"]["assets"]["meshes"][0]["url"].split("?")[-1])
-            accesskeys.append(filejson["data"]["model"]["assets"]["textures"][0]["urlTemplate"].split("?")[-1])
-            accesskeys.append(filejson["data"]["model"]["assets"]["tilesets"][0]["urlTemplate"].split("?")[-1])
-    except Exception:
-        logging.exception("Unable to open graph model details output json something probably wrong.....")
+            try:
+                accesskeys.append(filejson["data"]["model"]["assets"]["meshes"][0]["url"].split("?")[-1])
+                accesskeys.append(filejson["data"]["model"]["assets"]["textures"][0]["urlTemplate"].split("?")[-1])
+                accesskeys.append(filejson["data"]["model"]["assets"]["tilesets"][0]["urlTemplate"].split("?")[-1])
+            except:
+                pass
+    
+    except Exception as e:
+        logging.exception(f"setAccessURLs: Unable to open graph model details output json something probably wrong.....: {e}")
 
     try:
         url_ga = f"https://my.matterport.com/show/?m={pageid}"
@@ -543,12 +550,12 @@ class ExceptionWhatExceptionTaskGroup(asyncio.TaskGroup):
             pass
 
 
-async def AsyncArrayDownload(assets: list[AsyncDownloadItem]):
+async def AsyncArrayDownload(assets: list[AsyncDownloadItem], always_download=False):
     # with tqdm(total=(len(assets))) as pbar:
     async with ExceptionWhatExceptionTaskGroup() as tg:
         for asset in assets:
             # pbar.update(1)
-            tg.create_task(downloadFile(asset.type, asset.shouldExist, asset.url, asset.file))
+            tg.create_task(downloadFile(asset.type, asset.shouldExist, asset.url, asset.file, always_download=always_download))
             await asyncio.sleep(0.001)  # we need some sleep or we will not yield
             while MAX_TASKS_SEMAPHORE.locked():
                 await asyncio.sleep(0.01)
@@ -562,7 +569,7 @@ async def downloadInfo(pageid):
         if local_file.endswith("/"):
             local_file = local_file + "index.html"
         toDownload.append(AsyncDownloadItem("MODEL_INFO", True, f"https://my.matterport.com/{asset}", local_file))
-    await AsyncArrayDownload(toDownload)
+    await AsyncArrayDownload(toDownload, True)
 
     makeDirs("api/mp/models")
     with open("api/mp/models/graph", "w", encoding="UTF-8") as f:
@@ -577,7 +584,7 @@ async def downloadPlugins(pageid):
     with open("api/v1/plugins", "r", encoding="UTF-8") as f:
         pluginJson = json.loads(f.read())
     for plugin in pluginJson:
-        plugPath = f"showcase-sdk/plugins/published/{plugin["name"]}/{plugin["currentVersion"]}/plugin.json"
+        plugPath = f'showcase-sdk/plugins/published/{plugin["name"]}/{plugin["currentVersion"]}/plugin.json'
         await downloadFile("PLUGIN", True, f"https://static.matterport.com/{plugPath}", plugPath)
 
 
@@ -793,10 +800,11 @@ async def downloadCapture(pageid):
     # basisTranscoderWasm = threeMin.replace("three.min.js", "libs/basis/basis_transcoder.wasm")
     # basisTranscoderJs = threeMin.replace("three.min.js", "libs/basis/basis_transcoder.js")
     # webglVendors = [threeMin, dracoWasmWrapper, dracoDecoderWasm, basisTranscoderWasm, basisTranscoderJs]
-    match = re.search(r'"(https://cdn-\d*\.matterport\.com/models/[a-z0-9\-_/.]*/)([{}0-9a-z_/<>.]+)(\?t=.*?)"', base_page_text.encode("utf-8", errors="ignore").decode("unicode-escape"))  # some non-english matterport pages have unicode escapes for even the generic url chars
-
+    
+    match = re.search(r'"(https://cdn-\d*\.matterport\.com/models/[a-z0-9\-_/.]*/)(?:[{}0-9a-z_/<>.~]+)(\?t=.*?)"', base_page_text.encode("utf-8", errors="ignore").decode("unicode-escape"))  # some non-english matterport pages have unicode escapes for even the generic url chars
+    # print(match.group(1), match.group(2))
     if match:
-        accessurl = f"{match.group(1)}~/{{filename}}{match.group(3)}"
+        accessurl = f"{match.group(1)}~/{{filename}}{match.group(2)}"
 
     else:
         raise Exception(f"Can't find urls, try the main page: {url} in a browser to make sure it loads the model correctly")
@@ -880,8 +888,8 @@ async def AdvancedAssetDownload(base_page_text: str):
             with open("api/mp/models/graph_GetModelDetails.json", "r", encoding="UTF-8") as f:
                 graphModelDetailsJson = json.loads(f.read())
                 base_node = graphModelDetailsJson["data"]["model"]
-        except Exception:
-            logging.exception("Unable to open graph model details output json something probably wrong.....")
+        except Exception as e:
+            logging.exception(f"AdvancedAssetDownload: Unable to open graph model details output json something probably wrong.....: {e}")
 
         try:
             with open("api/mp/models/graph_GetSnapshots.json", "r", encoding="UTF-8") as f:
@@ -916,7 +924,7 @@ async def AdvancedAssetDownload(base_page_text: str):
 
         toDownload: list[AsyncDownloadItem] = []
         if CLA.getCommandLineArg(CommandLineArg.DEBUG):
-            mainMsgLog(f"AdvancedDownload photos: {len(base_node_snapshots["assets"]["photos"])} meshes: {len(base_node["assets"]["meshes"])}, locations: {len(base_node["locations"])}, tileset indexes: {len(base_node["assets"]["tilesets"])}, textures: {len(base_node["assets"]["textures"])}, ")
+            mainMsgLog(f'AdvancedDownload photos: {len(base_node_snapshots["assets"]["photos"])} meshes: {len(base_node["assets"]["meshes"])}, locations: {len(base_node["locations"])}, tileset indexes: {len(base_node["assets"]["tilesets"])}, textures: {len(base_node["assets"]["textures"])}, ')
 
         for mesh in base_node["assets"]["meshes"]:
             toDownload.append(AsyncDownloadItem("ADV_MODEL_MESH", "50k" not in mesh["url"], mesh["url"], urlparse(mesh["url"]).path[1:]))  # not expecting the non 50k one to work but mgiht as well try
@@ -944,19 +952,23 @@ async def AdvancedAssetDownload(base_page_text: str):
                 tilesetUrlTemplate = tilesetUrlTemplate.replace("?", "<file>?")
             tilesetBaseFile = urlparse(tilesetUrl).path[1:]
             try:
+                # print(tilesetUrl)
+                # print("1")
                 tileSetBytes = await downloadFileAndGetText("ADV_TILESET", False, tilesetUrl, tilesetBaseFile, isBinary=True)
+                # print("2")
                 tileSetText = tileSetBytes.decode("utf-8", "ignore")
                 # tileSetText = validUntilFix(tileSetText)
                 # with open(getModifiedName(tilesetBaseFile), "w", encoding="UTF-8") as f:
                 # f.write(tileSetText)
 
                 uris = re.findall(r'"uri":"(.+?)"', tileSetText)  # a bit brutish to extract rather than just walking the json
-
+                # print(f"URIS: {uris}")
                 uris.sort()
 
                 for uri in uris:
                     url = tilesetUrlTemplate.replace("<file>", uri)
                     try:
+                        # print(url)
                         chunkBytes = await downloadFileAndGetText("ADV_TILESET_GLB", False, url, urlparse(url).path[1:], isBinary=True)
                         chunkText = chunkBytes.decode("utf-8", "ignore")
                         chunks = re.findall(r"(lod[0-9]_[a-zA-Z0-9-_]+\.(jpg|ktx2))", chunkText)
@@ -1198,7 +1210,7 @@ def openDirReadGraphReqs(path, pageId):
 
 def SetupSession(use_proxy):
     global OUR_SESSION, MAX_CONCURRENT_REQUESTS
-    OUR_SESSION = requests.AsyncSession(impersonate="chrome", max_clients=MAX_CONCURRENT_REQUESTS, verify=CLA.getCommandLineArg(CommandLineArg.VERIFY_SSL), proxies=({"http": use_proxy, "https": use_proxy} if use_proxy else None), headers={"Referer": "https://my.matterport.com/", "x-matterport-application-name": "showcase"})
+    OUR_SESSION = requests.AsyncSession(impersonate="chrome", max_clients=MAX_CONCURRENT_REQUESTS, verify=CLA.getCommandLineArg(CommandLineArg.VERIFY_SSL), proxies=({"http": use_proxy, "https": use_proxy} if use_proxy else None), headers={"Referer": "https://my.matterport.com/", "x-matterport-application-name": "showcase", "User-Agent": "Mozilla/5.0", "Accept": "*/*"})
 
 
 def RegisterWindowsBrowsers():
