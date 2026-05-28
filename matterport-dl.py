@@ -939,6 +939,10 @@ async def AdvancedAssetDownload(base_page_text: str):
                     for face in range(6):
                         skyboxUrlTemplate = skybox["urlTemplate"].replace("<face>", f"{face}")
                         toDownload.append(AsyncDownloadItem("ADV_SKYBOX", False, skyboxUrlTemplate, urlparse(skyboxUrlTemplate).path[1:]))
+                    for variant in getVariants():
+                        orig_tileUrlTemplate = skybox['tileUrlTemplate']
+                        skyboxtileUrl = re.sub(r'[^/]+_face<face>_<x>_<y>\.jpg', variant, orig_tileUrlTemplate)
+                        toDownload.append(AsyncDownloadItem("SKYBOXEES_WITH_OVERLAY", False, skyboxtileUrl, urlparse(skyboxtileUrl).path[1:]))
                 except:
                     pass
 
