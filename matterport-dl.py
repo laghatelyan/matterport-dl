@@ -21,6 +21,7 @@ from urllib.parse import urlparse
 import pathlib
 import re
 import os
+import random
 import shutil
 import sys
 from contextvars import ContextVar
@@ -38,8 +39,8 @@ if sys.platform == "win32":
 
 
 BASE_MATTERPORTDL_DIR = pathlib.Path(__file__).resolve().parent
-MAX_CONCURRENT_REQUESTS = 8  # cffi will make sure no more than this many curl workers are used at once
-MAX_CONCURRENT_TASKS = 16  # while we could theoretically leave this unbound just relying on MAX_CONCURRENT_REQESTS there is little reason to spawn a million tasks at once
+MAX_CONCURRENT_REQUESTS = 16  # cffi will make sure no more than this many curl workers are used at once
+MAX_CONCURRENT_TASKS = 32  # while we could theoretically leave this unbound just relying on MAX_CONCURRENT_REQESTS there is little reason to spawn a million tasks at once
 
 # RATE_LIMITER = AsyncLimiter(5, 1)
 
@@ -49,6 +50,20 @@ last_get_accesskeys_time = 0
 ACCESS_URLS_LOCK = asyncio.Lock()
 UPDATING_ACCESS_URLS: ContextVar[bool] = ContextVar("UPDATING_ACCESS_URLS", default=False)
 RETRYABLE_SERVER_ERRORS = {500, 502, 503, 504}
+ACCESS_KEY_REFRESH_INTERVAL_SECONDS = 280
+MAX_BACKOFF_SECONDS = 60
+RATE_LIMIT_RETRIES = 7
+RATE_LIMIT_LOCK = asyncio.Lock()
+RATE_LIMIT_UNTIL = 0.0
+REQUEST_SPACING_SECONDS = 0.1
+REQUEST_SPACING_JITTER_SECONDS = 0.05
+CURRENT_REQUEST_SPACING_SECONDS = REQUEST_SPACING_SECONDS
+MAX_REQUEST_SPACING_SECONDS = 2.0
+PROXY_LIST: list[str] = []
+PROXY_INDEX = 0
+PROXY_LOCK = asyncio.Lock()
+PROXY_ROUND_COOLDOWN_SECONDS = 20
+PROXY_FAILURE_ROUNDS = 2
 SERVER_ERROR_RETRIES = 5
 
 
@@ -146,7 +161,7 @@ async def downloadFileWithJSONPost(type, shouldExist, url, file, post_json_str, 
 
     reqId = logUrlDownloadStart(type, file, url, descriptor, shouldExist)
     try:
-        resp: requests.Response = await OUR_SESSION.request(url=url, method="POST", headers={"Content-Type": "application/json"}, data=bytes(post_json_str, "utf-8"))
+        resp: requests.Response = await post_with_retry(url, headers={"Content-Type": "application/json"}, data=bytes(post_json_str, "utf-8"))
         # req.add_header('Content-Length', len(body_bytes))
         async with aiofiles.open(file, "wb") as the_file:
             await the_file.write(resp.content)
@@ -191,91 +206,261 @@ async def downloadFileAndGetText(type, shouldExist, url, file, post_data=None, i
 
 def getStatusCode(error):
     response = getattr(error, "response", None)
-    return getattr(response, "status_code", None)
+    status_code = getattr(response, "status_code", None)
+    if status_code is None:
+        status_code = getattr(response, "status", None)
+    if status_code is None:
+        status_code = getattr(error, "status_code", None)
+    if status_code is None:
+        status_code = getattr(error, "code", None)
+    if status_code is None:
+        match = re.search(r"\bHTTP\s+Error\s+(\d{3})\b", str(error))
+        if match:
+            status_code = match.group(1)
+    try:
+        return int(status_code) if status_code is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
-async def get_with_retry(url):
+def normalize_access_key(key):
+    if not key:
+        return ""
+    return key.split("?")[-1].lstrip("?")
+
+
+def unique_access_keys(keys):
+    seen = set()
+    unique_keys = []
+    for key in keys:
+        key = normalize_access_key(key)
+        if key and key not in seen:
+            seen.add(key)
+            unique_keys.append(key)
+    return unique_keys
+
+
+def retry_after_seconds(response, attempt):
+    retry_after = response.headers.get("Retry-After")
+    if retry_after is not None:
+        try:
+            return min(max(float(retry_after), 0), MAX_BACKOFF_SECONDS)
+        except (TypeError, ValueError):
+            pass
+    return min(2**attempt, MAX_BACKOFF_SECONDS)
+
+
+def normalize_proxy(proxy):
+    proxy = proxy.strip()
+    if not proxy:
+        return ""
+    if "://" not in proxy:
+        proxy = f"http://{proxy}"
+    return proxy
+
+
+def parse_proxy_list(proxy_list):
+    if not proxy_list:
+        return []
+    if os.path.exists(proxy_list):
+        with open(proxy_list, "r", encoding="UTF-8") as f:
+            proxy_list = f.read()
+    proxies = re.split(r"[\s,;]+", proxy_list)
+    return [proxy for proxy in (normalize_proxy(proxy) for proxy in proxies) if proxy]
+
+
+def proxy_config(proxy):
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
+
+
+async def get_current_proxy():
+    if not PROXY_LIST:
+        return None
+    async with PROXY_LOCK:
+        return PROXY_LIST[PROXY_INDEX % len(PROXY_LIST)]
+
+
+async def rotate_proxy(reason, url, used_proxy=None):
+    global PROXY_INDEX
+    if len(PROXY_LIST) <= 1:
+        return False
+    async with PROXY_LOCK:
+        old_proxy = PROXY_LIST[PROXY_INDEX % len(PROXY_LIST)]
+        if used_proxy is not None and old_proxy != used_proxy:
+            logging.info(f"Proxy already rotated after {reason}: {used_proxy} -> {old_proxy} for {url}")
+            return True
+        PROXY_INDEX = (PROXY_INDEX + 1) % len(PROXY_LIST)
+        new_proxy = PROXY_LIST[PROXY_INDEX]
+        logging.warning(f"Rotating proxy after {reason}: {old_proxy} -> {new_proxy} for {url}")
+        return True
+
+
+async def wait_for_request_slot():
+    global RATE_LIMIT_UNTIL
+    while True:
+        async with RATE_LIMIT_LOCK:
+            now = time.monotonic()
+            wait_seconds = RATE_LIMIT_UNTIL - now
+            if wait_seconds <= 0:
+                RATE_LIMIT_UNTIL = now + CURRENT_REQUEST_SPACING_SECONDS + random.uniform(0, REQUEST_SPACING_JITTER_SECONDS)
+                return
+        await asyncio.sleep(wait_seconds)
+
+
+async def slow_down_requests():
+    global CURRENT_REQUEST_SPACING_SECONDS
+    async with RATE_LIMIT_LOCK:
+        CURRENT_REQUEST_SPACING_SECONDS = min(CURRENT_REQUEST_SPACING_SECONDS * 1.35, MAX_REQUEST_SPACING_SECONDS)
+        logging.warning(f"Slowing request pace to one request every {CURRENT_REQUEST_SPACING_SECONDS:.2f} seconds")
+
+
+async def speed_up_requests():
+    global CURRENT_REQUEST_SPACING_SECONDS
+    async with RATE_LIMIT_LOCK:
+        CURRENT_REQUEST_SPACING_SECONDS = max(REQUEST_SPACING_SECONDS, CURRENT_REQUEST_SPACING_SECONDS * 0.995)
+
+
+async def set_rate_limit_cooldown(wait_seconds, url):
+    global RATE_LIMIT_UNTIL
+    async with RATE_LIMIT_LOCK:
+        next_allowed_time = time.monotonic() + wait_seconds
+        if next_allowed_time > RATE_LIMIT_UNTIL:
+            RATE_LIMIT_UNTIL = next_allowed_time
+            logging.warning(f"Received HTTP 429 for {url}; shared retry cooldown is {wait_seconds:g} seconds")
+
+
+async def request_once(method, url, **kwargs):
+    used_proxy = None
+    if "proxies" not in kwargs:
+        used_proxy = await get_current_proxy()
+        use_proxy_config = proxy_config(used_proxy)
+        if use_proxy_config:
+            kwargs["proxies"] = use_proxy_config
+    async with MAX_TASKS_SEMAPHORE:
+        try:
+            response = await OUR_SESSION.request(url=url, method=method, **kwargs)
+        except Exception as err:
+            setattr(err, "_mpd_used_proxy", used_proxy)
+            raise
+    return response, used_proxy
+
+
+async def request_with_retry(method, url, **kwargs):
     rate_limit_attempt = 0
+    proxy_failure_attempt = 0
     server_error_attempt = 0
     while True:
-        response: requests.Response = await OUR_SESSION.get(url)
+        await wait_for_request_slot()
+        try:
+            response, used_proxy = await request_once(method, url, **kwargs)
+        except Exception as err:
+            used_proxy = getattr(err, "_mpd_used_proxy", None)
+            if used_proxy and len(PROXY_LIST) > 1:
+                proxy_failure_attempt += 1
+                logging.warning(f"Proxy request failed through {used_proxy}: {err}; rotating proxy for {url}")
+                await rotate_proxy("proxy failure", url, used_proxy)
+                if proxy_failure_attempt % len(PROXY_LIST) == 0:
+                    await set_rate_limit_cooldown(PROXY_ROUND_COOLDOWN_SECONDS, url)
+                if proxy_failure_attempt < len(PROXY_LIST) * PROXY_FAILURE_ROUNDS:
+                    continue
+            raise
+
         if response.status_code == 429:
-            retry_after = response.headers.get("Retry-After")
-            try:
-                wait_seconds = max(float(retry_after), 0) if retry_after is not None else min(2**rate_limit_attempt, 60)
-            except (TypeError, ValueError):
-                wait_seconds = min(2**rate_limit_attempt, 60)
-            logging.warning(f"Received HTTP 429 for {url}; retrying in {wait_seconds:g} seconds")
+            if rate_limit_attempt >= RATE_LIMIT_RETRIES:
+                logging.error(f"Received HTTP 429 for {url}; retry limit exceeded")
+                response.raise_for_status()
+
+            wait_seconds = retry_after_seconds(response, rate_limit_attempt)
             rate_limit_attempt += 1
-            await asyncio.sleep(wait_seconds)
+            rotated = await rotate_proxy("HTTP 429", url, used_proxy)
+            if rotated:
+                if rate_limit_attempt % len(PROXY_LIST) == 0:
+                    await set_rate_limit_cooldown(min(wait_seconds, PROXY_ROUND_COOLDOWN_SECONDS), url)
+                continue
+
+            await slow_down_requests()
+            await set_rate_limit_cooldown(wait_seconds, url)
             continue
 
         if response.status_code in RETRYABLE_SERVER_ERRORS and server_error_attempt < SERVER_ERROR_RETRIES:
-            wait_seconds = min(2**server_error_attempt, 60)
+            wait_seconds = min(2**server_error_attempt, MAX_BACKOFF_SECONDS)
             server_error_attempt += 1
             logging.warning(f"Received HTTP {response.status_code} for {url}; retrying in {wait_seconds} seconds")
             await asyncio.sleep(wait_seconds)
             continue
 
         response.raise_for_status()
+        await speed_up_requests()
         return response
+
+
+async def get_with_retry(url):
+    return await request_with_retry("GET", url)
+
+
+async def post_with_retry(url, **kwargs):
+    return await request_with_retry("POST", url, **kwargs)
 
 
 # Add type parameter, shortResourcePath, shouldExist
 async def downloadFile(type, shouldExist, url, file, post_data=None, always_download=False, get_or_replace_key=True):
     global accesskeys, MAX_TASKS_SEMAPHORE, OUR_SESSION, pageId
-    async with MAX_TASKS_SEMAPHORE:
-        if get_or_replace_key:
-            url = GetOrReplaceKey(url, False)
+    if get_or_replace_key:
+        url = GetOrReplaceKey(url, False)
 
-        if not CLA.getCommandLineArg(CommandLineArg.TILDE):
-            file = file.replace("~", "_")
+    if not CLA.getCommandLineArg(CommandLineArg.TILDE):
+        file = file.replace("~", "_")
 
-        if "/" in file:
-            makeDirs(os.path.dirname(file))
-        if "?" in file:
-            file = file.split("?")[0]
+    if "/" in file:
+        makeDirs(os.path.dirname(file))
+    if "?" in file:
+        file = file.split("?")[0]
 
-        if not CLA.getCommandLineArg(CommandLineArg.DOWNLOAD) or (os.path.exists(file) and not always_download):  # skip already downloaded files except idnex.html which is really json possibly wit hnewer access keys?
-            logUrlDownloadSkipped(type, file, url, "")
-            return
-        reqId = logUrlDownloadStart(type, file, url, "", shouldExist)
-        try:
-            # async with RATE_LIMITER:
-            response = await get_with_retry(url)
-            # print(url)
-            # print("___---___---___")
-            # print(response.headers)
-            async with aiofiles.open(file, "wb") as f:
-                await f.write(response.content)
-            logUrlDownloadFinish(type, file, url, "", shouldExist, reqId)
-            return
-        except Exception as err:
-            if getStatusCode(err) not in {403, 410}:
-                logUrlDownloadFinish(type, file, url, "", shouldExist, reqId, err)
-                raise err
-
-            await setAccessURLs(pageId)
-            # Try again but with different accesskeys
-            if "?t=" in url:
-                for accessurl in accesskeys:
-                    url2 = ""
-                    try:
-                        url2 = f"{url.split('?')[0]}?{accessurl}"
-                        response = await get_with_retry(url2)
-
-                        async with aiofiles.open(file, "wb") as f:
-                            await f.write(response.content)
-                        logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId)
-                        return
-                    except Exception as err2:
-                        if getStatusCode(err2) in {403, 410}:
-                            logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId, err2, True)
-                            continue
-                        logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId, err2)
-                        raise err2
+    if not CLA.getCommandLineArg(CommandLineArg.DOWNLOAD) or (os.path.exists(file) and not always_download):  # skip already downloaded files except idnex.html which is really json possibly wit hnewer access keys?
+        logUrlDownloadSkipped(type, file, url, "")
+        return
+    reqId = logUrlDownloadStart(type, file, url, "", shouldExist)
+    try:
+        # async with RATE_LIMITER:
+        response = await get_with_retry(url)
+        # print(url)
+        # print("___---___---___")
+        # print(response.headers)
+        async with aiofiles.open(file, "wb") as f:
+            await f.write(response.content)
+        logUrlDownloadFinish(type, file, url, "", shouldExist, reqId)
+        return
+    except Exception as err:
+        status_code = getStatusCode(err)
+        if status_code not in {403, 410}:
             logUrlDownloadFinish(type, file, url, "", shouldExist, reqId, err)
             raise err
+
+        logging.warning(f"Received HTTP {status_code} for {url}; refreshing accesskeys")
+        await setAccessURLs(pageId, True)
+        # Try again but with different accesskeys
+        if "?t=" in url:
+            for accessurl in accesskeys:
+                url2 = ""
+                try:
+                    url2 = f"{url.split('?')[0]}?{accessurl}"
+                    response = await get_with_retry(url2)
+
+                    async with aiofiles.open(file, "wb") as f:
+                        await f.write(response.content)
+                        logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId)
+                        return
+                except Exception as err2:
+                    status_code2 = getStatusCode(err2)
+                    if status_code2 in {403, 410}:
+                        logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId, err2, True)
+                        continue
+                    logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId, err2)
+                    raise err2
+        logUrlDownloadFinish(type, file, url, "", shouldExist, reqId, err)
+        raise err
 
 
 def validUntilFix(text):
@@ -488,7 +673,9 @@ async def downloadWebglVendors(urls):
         await downloadFile("WEBGL_FILE", False, url, urlparse(url).path[1:])
 
 
-async def setAccessURLs(pageid):
+async def setAccessURLs(pageid, force=False):
+    global last_get_accesskeys_time
+
     if UPDATING_ACCESS_URLS.get():
         logging.info("LA: Already updating accesskeys in this task, skipping nested update")
         return
@@ -496,26 +683,30 @@ async def setAccessURLs(pageid):
     if ACCESS_URLS_LOCK.locked():
         logging.info("LA: Waiting for accesskeys update already in progress")
 
+    refresh_started_at = last_get_accesskeys_time
     async with ACCESS_URLS_LOCK:
+        if force and last_get_accesskeys_time > refresh_started_at:
+            logging.info("LA: Accesskeys were refreshed by another task")
+            return
+
         token = UPDATING_ACCESS_URLS.set(True)
         try:
-            await _setAccessURLs(pageid)
+            await _setAccessURLs(pageid, force)
         finally:
             UPDATING_ACCESS_URLS.reset(token)
 
 
-async def _setAccessURLs(pageid):
+async def _setAccessURLs(pageid, force=False):
     global accesskeys, last_get_accesskeys_time
 
     elapsed_time = time.time() - last_get_accesskeys_time
-    if elapsed_time <= 280:
+    if not force and elapsed_time <= ACCESS_KEY_REFRESH_INTERVAL_SECONDS:
         logging.info("LA: Less than 280 seconds have passed, skipping getting keys")
         return
-    last_get_accesskeys_time = time.time()
 
     logging.info(f"LA: Starting get new accesskeys")
     logging.info(f"LA: Previous accesskeys: {accesskeys}")
-    accesskeys = []
+    new_accesskeys = []
 
     # Force download graphs for updating keys
     await downloadGraphModels(pageid)
@@ -524,9 +715,9 @@ async def _setAccessURLs(pageid):
         with open("api/mp/models/graph_GetModelDetails.json", "r", encoding="UTF-8") as f:
             filejson = json.load(f)
             try:
-                accesskeys.append(filejson["data"]["model"]["assets"]["meshes"][0]["url"].split("?")[-1])
-                accesskeys.append(filejson["data"]["model"]["assets"]["textures"][0]["urlTemplate"].split("?")[-1])
-                accesskeys.append(filejson["data"]["model"]["assets"]["tilesets"][0]["urlTemplate"].split("?")[-1])
+                new_accesskeys.append(filejson["data"]["model"]["assets"]["meshes"][0]["url"])
+                new_accesskeys.append(filejson["data"]["model"]["assets"]["textures"][0]["urlTemplate"])
+                new_accesskeys.append(filejson["data"]["model"]["assets"]["tilesets"][0]["urlTemplate"])
             except:
                 pass
     
@@ -539,7 +730,7 @@ async def _setAccessURLs(pageid):
         match = re.search(r'"(https://cdn-\d*\.matterport\.com/models/[a-z0-9\-_/.]*/)([{}0-9a-z_/<>.]+)(\?t=.*?)"',
                           base_page_text.encode("utf-8", errors="ignore").decode("unicode-escape"))
         if match:
-            accesskeys.append(match.group(3))
+            new_accesskeys.append(match.group(3))
             #accessurl = f"{match.group(1)}~/{{filename}}{match.group(3)}"
         else:
             raise Exception(
@@ -554,10 +745,10 @@ async def _setAccessURLs(pageid):
             filejson = response.json()
             if i == 2:
                 # Обработка файла типа 2
-                accesskeys.append(filejson["base.url"].split("?")[-1])
+                new_accesskeys.append(filejson["base.url"])
             elif i == 3:
                 # Обработка файла типа 3
-                accesskeys.append(filejson["templates"][0].split("?")[-1])
+                new_accesskeys.append(filejson["templates"][0])
         except Exception:
             logging.info(f"Failed to fetch URL: {url}, status:")
             pass
@@ -578,7 +769,7 @@ async def _setAccessURLs(pageid):
         match = re.search(r'(t=[^&]+)', player_api_v2['image'])
         if match:
             t_value = match.group(1)
-            accesskeys.append(t_value)
+            new_accesskeys.append(t_value)
             logging.debug(f"New hash: {t_value}")
         else:
             logging.debug("New hash not found")
@@ -586,7 +777,13 @@ async def _setAccessURLs(pageid):
         logging.info(f"Failed to fetch URL: {player_api_v2_url}, status:")
         pass
 
-    logging.info(f"LA: New accesskeys: {accesskeys}")
+    new_accesskeys = unique_access_keys(new_accesskeys)
+    if new_accesskeys:
+        accesskeys = new_accesskeys
+        last_get_accesskeys_time = time.time()
+        logging.info(f"LA: New accesskeys: {accesskeys}")
+    else:
+        logging.warning("LA: Unable to get new accesskeys; keeping previous accesskeys")
 
 
 class AsyncDownloadItem:
@@ -618,7 +815,7 @@ async def AsyncArrayDownload(assets: list[AsyncDownloadItem], always_download=Fa
         for asset in assets:
             # pbar.update(1)
             tg.create_task(downloadFile(asset.type, asset.shouldExist, asset.url, asset.file, always_download=always_download))
-            await asyncio.sleep(0.001)  # we need some sleep or we will not yield
+            await asyncio.sleep(REQUEST_SPACING_SECONDS / MAX_CONCURRENT_TASKS)  # backpressure for task creation; actual HTTP pacing is in request_with_retry()
             while MAX_TASKS_SEMAPHORE.locked():
                 await asyncio.sleep(0.01)
 
@@ -832,7 +1029,10 @@ async def downloadCapture(pageid):
 
     CLA.SaveToFile(RUN_ARGS_CONFIG_NAME)
 
-    logging.basicConfig(filename="run_report.log", level=logging.DEBUG, format="%(asctime)s %(levelname)-8s %(message)s", datefmt="%Y-%m-%d %H:%M:%S", encoding="utf-8")
+    try:
+        logging.basicConfig(filename="run_report.log", level=logging.DEBUG, format="%(asctime)s %(levelname)-8s %(message)s", datefmt="%Y-%m-%d %H:%M:%S", encoding="utf-8", force=True)
+    except ValueError:
+        logging.basicConfig(filename="run_report.log", level=logging.DEBUG, format="%(asctime)s %(levelname)-8s %(message)s", datefmt="%Y-%m-%d %H:%M:%S", force=True)
 
     if CLA.getCommandLineArg(CommandLineArg.DEBUG):
         makeDirs("debug")
@@ -1274,9 +1474,13 @@ def openDirReadGraphReqs(path, pageId):
                 GRAPH_DATA_REQ[file.replace(".json", "")] = f.read().replace("[MATTERPORT_MODEL_ID]", pageId)
 
 
-def SetupSession(use_proxy):
-    global OUR_SESSION, MAX_CONCURRENT_REQUESTS
-    OUR_SESSION = requests.AsyncSession(impersonate="chrome", max_clients=MAX_CONCURRENT_REQUESTS, verify=CLA.getCommandLineArg(CommandLineArg.VERIFY_SSL), proxies=({"http": use_proxy, "https": use_proxy} if use_proxy else None), headers={"Referer": "https://my.matterport.com/", "x-matterport-application-name": "showcase", "User-Agent": "Mozilla/5.0", "Accept": "*/*"})
+def SetupSession(use_proxy, proxy_list=""):
+    global OUR_SESSION, MAX_CONCURRENT_REQUESTS, PROXY_LIST, PROXY_INDEX
+    PROXY_LIST = parse_proxy_list(proxy_list) or parse_proxy_list(use_proxy)
+    PROXY_INDEX = 0
+    if PROXY_LIST:
+        logging.info(f"Configured {len(PROXY_LIST)} proxy/proxies")
+    OUR_SESSION = requests.AsyncSession(impersonate="chrome", max_clients=MAX_CONCURRENT_REQUESTS, verify=CLA.getCommandLineArg(CommandLineArg.VERIFY_SSL), headers={"Referer": "https://my.matterport.com/", "x-matterport-application-name": "showcase", "User-Agent": "Mozilla/5.0", "Accept": "*/*"})
 
 
 def RegisterWindowsBrowsers():
@@ -1310,7 +1514,7 @@ def RegisterWindowsBrowsers():
             webbrowser.register(name, None, webbrowser.GenericBrowser(cmd))
 
 
-CommandLineArg = Enum("CommandLineArg", ["ADVANCED_DOWNLOAD", "PROXY", "VERIFY_SSL", "DEBUG", "CONSOLE_LOG", "BRUTE_JS", "TILDE", "BASE_FOLDER", "ALIAS", "DOWNLOAD", "MAIN_ASSET_DOWNLOAD", "MANUAL_HOST_REPLACEMENT", "ALWAYS_DOWNLOAD_GRAPH_REQS","QUIET", "HELP", "ADV_HELP", "AUTO_SERVE"])
+CommandLineArg = Enum("CommandLineArg", ["ADVANCED_DOWNLOAD", "PROXY", "PROXY_LIST", "VERIFY_SSL", "DEBUG", "CONSOLE_LOG", "BRUTE_JS", "TILDE", "BASE_FOLDER", "ALIAS", "DOWNLOAD", "MAIN_ASSET_DOWNLOAD", "MANUAL_HOST_REPLACEMENT", "ALWAYS_DOWNLOAD_GRAPH_REQS","QUIET", "HELP", "ADV_HELP", "AUTO_SERVE"])
 ArgAppliesTo = Enum("ArgAppliesTo", ["DOWNLOAD", "SERVING", "BOTH"])
 
 
@@ -1420,6 +1624,7 @@ if __name__ == "__main__":
     CLA.addCommandLineArg(CommandLineArg.BASE_FOLDER, "folder to store downloaded models in (or serve from)", "./downloads", itemValueHelpDisplay="dir", allow_saved=False, applies_to=ArgAppliesTo.BOTH)
     CLA.addCommandLineArg(CommandLineArg.BRUTE_JS, "downloading the range of matterports many JS files numbered 1->999.js, through trying them all rather than just the ones we know", False)
     CLA.addCommandLineArg(CommandLineArg.PROXY, "using web proxy specified for all requests", "", "127.0.0.1:8866", allow_saved=False)
+    CLA.addCommandLineArg(CommandLineArg.PROXY_LIST, "using and rotating through proxies from a comma/space separated list or a file path", "", "proxy1:port,proxy2:port", allow_saved=False)
     CLA.addCommandLineArg(CommandLineArg.TILDE, "allowing tildes on file paths, likely must be disabled for Apple/Linux, should be enabled during capture run", sys.platform == "win32")
     CLA.addCommandLineArg(CommandLineArg.ALIAS, "create an alias symlink for the download with this name, does not override any existing (can be used when serving)", "", itemValueHelpDisplay="name")
     CLA.addCommandLineArg(CommandLineArg.ADVANCED_DOWNLOAD, "downloading advanced assets enables things like skyboxes, dollhouse, floorplan layouts", True)
@@ -1452,7 +1657,7 @@ if __name__ == "__main__":
                 arr.insert(0, "matterport-dl.py")
                 sys.argv = arr
 
-    SetupSession(CLA.getCommandLineArg(CommandLineArg.PROXY))
+    SetupSession(CLA.getCommandLineArg(CommandLineArg.PROXY), CLA.getCommandLineArg(CommandLineArg.PROXY_LIST))
     pageId = ""
     if len(sys.argv) > 1:
         pageId = getPageId(sys.argv[1])
@@ -1478,9 +1683,9 @@ if __name__ == "__main__":
     elif len(sys.argv) == 4 and not CLA.getCommandLineArg(CommandLineArg.HELP) and not CLA.getCommandLineArg(CommandLineArg.ADV_HELP):
         os.chdir(getPageId(pageId))
         try:
-            logging.basicConfig(filename="server.log", encoding="utf-8", level=logging.DEBUG, format="%(asctime)s %(levelname)-8s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+            logging.basicConfig(filename="server.log", encoding="utf-8", level=logging.DEBUG, format="%(asctime)s %(levelname)-8s %(message)s", datefmt="%Y-%m-%d %H:%M:%S", force=True)
         except ValueError:
-            logging.basicConfig(filename="server.log", level=logging.DEBUG, format="%(asctime)s %(levelname)-8s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+            logging.basicConfig(filename="server.log", level=logging.DEBUG, format="%(asctime)s %(levelname)-8s %(message)s", datefmt="%Y-%m-%d %H:%M:%S", force=True)
         logging.info("Server started up")
         url = "http://" + sys.argv[2] + ":" + sys.argv[3]
         print("View in browser: " + url)
