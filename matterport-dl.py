@@ -23,6 +23,7 @@ import re
 import os
 import shutil
 import sys
+from contextvars import ContextVar
 from typing import Any, Self, TypeVar, ClassVar, cast
 from dataclasses import dataclass
 
@@ -30,6 +31,7 @@ import logging
 from tqdm import tqdm
 from http.server import HTTPServer, SimpleHTTPRequestHandler
 import decimal
+# from aiolimiter import AsyncLimiter
 
 if sys.platform == "win32":
     asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -39,9 +41,15 @@ BASE_MATTERPORTDL_DIR = pathlib.Path(__file__).resolve().parent
 MAX_CONCURRENT_REQUESTS = 8  # cffi will make sure no more than this many curl workers are used at once
 MAX_CONCURRENT_TASKS = 16  # while we could theoretically leave this unbound just relying on MAX_CONCURRENT_REQESTS there is little reason to spawn a million tasks at once
 
+# RATE_LIMITER = AsyncLimiter(5, 1)
+
 # Matterport uses various access keys for a page, when the primary key doesnt work we try some other ones,  note a single model can have 1400+ unique access keys not sure which matter vs not
 accesskeys = []
 last_get_accesskeys_time = 0
+ACCESS_URLS_LOCK = asyncio.Lock()
+UPDATING_ACCESS_URLS: ContextVar[bool] = ContextVar("UPDATING_ACCESS_URLS", default=False)
+RETRYABLE_SERVER_ERRORS = {500, 502, 503, 504}
+SERVER_ERROR_RETRIES = 5
 
 
 dirsMadeCache: dict[str, bool] = {}
@@ -180,6 +188,39 @@ async def downloadFileAndGetText(type, shouldExist, url, file, post_data=None, i
         async with aiofiles.open(file, readMode, encoding=encoding) as f:  # type: ignore - r and rb are handled but by diff overload groups
             return await f.read()
 
+
+def getStatusCode(error):
+    response = getattr(error, "response", None)
+    return getattr(response, "status_code", None)
+
+
+async def get_with_retry(url):
+    rate_limit_attempt = 0
+    server_error_attempt = 0
+    while True:
+        response: requests.Response = await OUR_SESSION.get(url)
+        if response.status_code == 429:
+            retry_after = response.headers.get("Retry-After")
+            try:
+                wait_seconds = max(float(retry_after), 0) if retry_after is not None else min(2**rate_limit_attempt, 60)
+            except (TypeError, ValueError):
+                wait_seconds = min(2**rate_limit_attempt, 60)
+            logging.warning(f"Received HTTP 429 for {url}; retrying in {wait_seconds:g} seconds")
+            rate_limit_attempt += 1
+            await asyncio.sleep(wait_seconds)
+            continue
+
+        if response.status_code in RETRYABLE_SERVER_ERRORS and server_error_attempt < SERVER_ERROR_RETRIES:
+            wait_seconds = min(2**server_error_attempt, 60)
+            server_error_attempt += 1
+            logging.warning(f"Received HTTP {response.status_code} for {url}; retrying in {wait_seconds} seconds")
+            await asyncio.sleep(wait_seconds)
+            continue
+
+        response.raise_for_status()
+        return response
+
+
 # Add type parameter, shortResourcePath, shouldExist
 async def downloadFile(type, shouldExist, url, file, post_data=None, always_download=False, get_or_replace_key=True):
     global accesskeys, MAX_TASKS_SEMAPHORE, OUR_SESSION, pageId
@@ -200,16 +241,20 @@ async def downloadFile(type, shouldExist, url, file, post_data=None, always_down
             return
         reqId = logUrlDownloadStart(type, file, url, "", shouldExist)
         try:
-            response = await OUR_SESSION.get(url)
+            # async with RATE_LIMITER:
+            response = await get_with_retry(url)
             # print(url)
             # print("___---___---___")
             # print(response.headers)
-            response.raise_for_status()  # Raise an exception if the response has an error status code
             async with aiofiles.open(file, "wb") as f:
                 await f.write(response.content)
             logUrlDownloadFinish(type, file, url, "", shouldExist, reqId)
             return
         except Exception as err:
+            if getStatusCode(err) not in {403, 410}:
+                logUrlDownloadFinish(type, file, url, "", shouldExist, reqId, err)
+                raise err
+
             await setAccessURLs(pageId)
             # Try again but with different accesskeys
             if "?t=" in url:
@@ -217,16 +262,18 @@ async def downloadFile(type, shouldExist, url, file, post_data=None, always_down
                     url2 = ""
                     try:
                         url2 = f"{url.split('?')[0]}?{accessurl}"
-                        response = await OUR_SESSION.get(url2)
-                        response.raise_for_status()  # Raise an exception if the response has an error status code
+                        response = await get_with_retry(url2)
 
                         async with aiofiles.open(file, "wb") as f:
                             await f.write(response.content)
                         logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId)
                         return
                     except Exception as err2:
-                        logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId, err2, True)
-                        pass
+                        if getStatusCode(err2) in {403, 410}:
+                            logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId, err2, True)
+                            continue
+                        logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId, err2)
+                        raise err2
             logUrlDownloadFinish(type, file, url, "", shouldExist, reqId, err)
             raise err
 
@@ -442,6 +489,22 @@ async def downloadWebglVendors(urls):
 
 
 async def setAccessURLs(pageid):
+    if UPDATING_ACCESS_URLS.get():
+        logging.info("LA: Already updating accesskeys in this task, skipping nested update")
+        return
+
+    if ACCESS_URLS_LOCK.locked():
+        logging.info("LA: Waiting for accesskeys update already in progress")
+
+    async with ACCESS_URLS_LOCK:
+        token = UPDATING_ACCESS_URLS.set(True)
+        try:
+            await _setAccessURLs(pageid)
+        finally:
+            UPDATING_ACCESS_URLS.reset(token)
+
+
+async def _setAccessURLs(pageid):
     global accesskeys, last_get_accesskeys_time
 
     elapsed_time = time.time() - last_get_accesskeys_time
@@ -486,9 +549,8 @@ async def setAccessURLs(pageid):
 
     for i in range(1, 4):
         url = f"https://my.matterport.com/api/player/models/{pageid}/files?type={i}"
-        response = await OUR_SESSION.get(url)
         try:
-            response.raise_for_status()
+            response = await get_with_retry(url)
             filejson = response.json()
             if i == 2:
                 # Обработка файла типа 2
@@ -510,8 +572,8 @@ async def setAccessURLs(pageid):
     #     filejson = json.load(f)
     #     accesskeys.append(filejson["templates"][0].split("?")[-1])
     try:
-        player_api_v2 = await OUR_SESSION.get(f"https://my.matterport.com/api/v2/player/models/{pageid}")
-        player_api_v2.raise_for_status()
+        player_api_v2_url = f"https://my.matterport.com/api/v2/player/models/{pageid}"
+        player_api_v2 = await get_with_retry(player_api_v2_url)
         player_api_v2 = player_api_v2.json()
         match = re.search(r'(t=[^&]+)', player_api_v2['image'])
         if match:
@@ -521,7 +583,7 @@ async def setAccessURLs(pageid):
         else:
             logging.debug("New hash not found")
     except Exception:
-        logging.info(f"Failed to fetch URL: {player_api_v2}, status:")
+        logging.info(f"Failed to fetch URL: {player_api_v2_url}, status:")
         pass
 
     logging.info(f"LA: New accesskeys: {accesskeys}")
