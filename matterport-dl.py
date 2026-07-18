@@ -51,6 +51,7 @@ ACCESS_URLS_LOCK = asyncio.Lock()
 UPDATING_ACCESS_URLS: ContextVar[bool] = ContextVar("UPDATING_ACCESS_URLS", default=False)
 RETRYABLE_SERVER_ERRORS = {500, 502, 503, 504}
 ACCESS_KEY_REFRESH_INTERVAL_SECONDS = 280
+ACCESS_KEY_EXPIRY_REFRESH_MARGIN_SECONDS = 120
 MAX_BACKOFF_SECONDS = 60
 RATE_LIMIT_RETRIES = 7
 RATE_LIMIT_LOCK = asyncio.Lock()
@@ -240,6 +241,35 @@ def unique_access_keys(keys):
     return unique_keys
 
 
+def replace_url_access_key(url, accesskey):
+    accesskey = normalize_access_key(accesskey)
+    if not accesskey:
+        return url
+    if "?" not in url:
+        return url
+    return f"{url.split('?')[0]}?{accesskey}"
+
+
+def access_key_expires_at(url_or_key):
+    match = re.search(r"(?:^|[?&])t=[^-&]+-[^-&]+-(\d{10})-", url_or_key)
+    if not match:
+        return None
+    try:
+        return int(match.group(1))
+    except ValueError:
+        return None
+
+
+def access_key_is_expired(url_or_key):
+    expires_at = access_key_expires_at(url_or_key)
+    return expires_at is not None and expires_at <= time.time() + ACCESS_KEY_EXPIRY_REFRESH_MARGIN_SECONDS
+
+
+def get_fresh_accesskeys():
+    fresh_keys = [key for key in accesskeys if not access_key_is_expired(key)]
+    return fresh_keys or accesskeys
+
+
 def retry_after_seconds(response, attempt):
     retry_after = response.headers.get("Retry-After")
     if retry_after is not None:
@@ -421,6 +451,14 @@ async def downloadFile(type, shouldExist, url, file, post_data=None, always_down
     if not CLA.getCommandLineArg(CommandLineArg.DOWNLOAD) or (os.path.exists(file) and not always_download):  # skip already downloaded files except idnex.html which is really json possibly wit hnewer access keys?
         logUrlDownloadSkipped(type, file, url, "")
         return
+
+    if "?t=" in url and access_key_is_expired(url):
+        logging.warning(f"Accesskey is expired for {url}; refreshing before request")
+        await setAccessURLs(pageId, True)
+        fresh_accesskeys = get_fresh_accesskeys()
+        if fresh_accesskeys:
+            url = replace_url_access_key(url, fresh_accesskeys[0])
+
     reqId = logUrlDownloadStart(type, file, url, "", shouldExist)
     try:
         # async with RATE_LIMITER:
@@ -442,16 +480,16 @@ async def downloadFile(type, shouldExist, url, file, post_data=None, always_down
         await setAccessURLs(pageId, True)
         # Try again but with different accesskeys
         if "?t=" in url:
-            for accessurl in accesskeys:
+            for accessurl in get_fresh_accesskeys():
                 url2 = ""
                 try:
-                    url2 = f"{url.split('?')[0]}?{accessurl}"
+                    url2 = replace_url_access_key(url, accessurl)
                     response = await get_with_retry(url2)
 
                     async with aiofiles.open(file, "wb") as f:
                         await f.write(response.content)
-                        logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId)
-                        return
+                    logUrlDownloadFinish(type, file, url2, "", shouldExist, reqId)
+                    return
                 except Exception as err2:
                     status_code2 = getStatusCode(err2)
                     if status_code2 in {403, 410}:
