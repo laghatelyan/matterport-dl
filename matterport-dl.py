@@ -47,6 +47,7 @@ MAX_CONCURRENT_TASKS = 32  # while we could theoretically leave this unbound jus
 # Matterport uses various access keys for a page, when the primary key doesnt work we try some other ones,  note a single model can have 1400+ unique access keys not sure which matter vs not
 accesskeys = []
 last_get_accesskeys_time = 0
+ACCESS_KEYS_PROXY = None
 ACCESS_URLS_LOCK = asyncio.Lock()
 UPDATING_ACCESS_URLS: ContextVar[bool] = ContextVar("UPDATING_ACCESS_URLS", default=False)
 RETRYABLE_SERVER_ERRORS = {500, 502, 503, 504}
@@ -241,12 +242,22 @@ def unique_access_keys(keys):
     return unique_keys
 
 
+def get_query_param(url_or_key, param):
+    query = url_or_key.split("?", 1)[-1]
+    values = urllib.parse.parse_qs(query).get(param)
+    return values[0] if values else None
+
+
 def replace_url_access_key(url, accesskey):
     accesskey = normalize_access_key(accesskey)
     if not accesskey:
         return url
     if "?" not in url:
         return url
+    if "k=" not in accesskey:
+        scope = get_query_param(url, "k")
+        if scope:
+            accesskey = f"{accesskey}&k={urllib.parse.quote(scope, safe='')}"
     return f"{url.split('?')[0]}?{accesskey}"
 
 
@@ -265,9 +276,21 @@ def access_key_is_expired(url_or_key):
     return expires_at is not None and expires_at <= time.time() + ACCESS_KEY_EXPIRY_REFRESH_MARGIN_SECONDS
 
 
-def get_fresh_accesskeys():
+def get_fresh_accesskeys(url=""):
     fresh_keys = [key for key in accesskeys if not access_key_is_expired(key)]
-    return fresh_keys or accesskeys
+    usable_keys = fresh_keys or accesskeys
+    scope = get_query_param(url, "k") if url else None
+    if scope:
+        scoped_keys = [key for key in usable_keys if get_query_param(key, "k") == scope]
+        if scoped_keys:
+            return scoped_keys
+    return usable_keys
+
+
+async def access_keys_need_proxy_refresh():
+    if not PROXY_LIST or not accesskeys:
+        return False
+    return await get_current_proxy() != ACCESS_KEYS_PROXY
 
 
 def retry_after_seconds(response, attempt):
@@ -452,10 +475,10 @@ async def downloadFile(type, shouldExist, url, file, post_data=None, always_down
         logUrlDownloadSkipped(type, file, url, "")
         return
 
-    if "?t=" in url and access_key_is_expired(url):
-        logging.warning(f"Accesskey is expired for {url}; refreshing before request")
+    if "?t=" in url and (access_key_is_expired(url) or await access_keys_need_proxy_refresh()):
+        logging.warning(f"Accesskey is expired or belongs to another proxy for {url}; refreshing before request")
         await setAccessURLs(pageId, True)
-        fresh_accesskeys = get_fresh_accesskeys()
+        fresh_accesskeys = get_fresh_accesskeys(url)
         if fresh_accesskeys:
             url = replace_url_access_key(url, fresh_accesskeys[0])
 
@@ -480,7 +503,7 @@ async def downloadFile(type, shouldExist, url, file, post_data=None, always_down
         await setAccessURLs(pageId, True)
         # Try again but with different accesskeys
         if "?t=" in url:
-            for accessurl in get_fresh_accesskeys():
+            for accessurl in get_fresh_accesskeys(url):
                 url2 = ""
                 try:
                     url2 = replace_url_access_key(url, accessurl)
@@ -712,7 +735,7 @@ async def downloadWebglVendors(urls):
 
 
 async def setAccessURLs(pageid, force=False):
-    global last_get_accesskeys_time
+    global last_get_accesskeys_time, ACCESS_KEYS_PROXY
 
     if UPDATING_ACCESS_URLS.get():
         logging.info("LA: Already updating accesskeys in this task, skipping nested update")
@@ -723,7 +746,8 @@ async def setAccessURLs(pageid, force=False):
 
     refresh_started_at = last_get_accesskeys_time
     async with ACCESS_URLS_LOCK:
-        if force and last_get_accesskeys_time > refresh_started_at:
+        current_proxy = await get_current_proxy()
+        if force and last_get_accesskeys_time > refresh_started_at and ACCESS_KEYS_PROXY == current_proxy:
             logging.info("LA: Accesskeys were refreshed by another task")
             return
 
@@ -735,14 +759,16 @@ async def setAccessURLs(pageid, force=False):
 
 
 async def _setAccessURLs(pageid, force=False):
-    global accesskeys, last_get_accesskeys_time
+    global accesskeys, last_get_accesskeys_time, ACCESS_KEYS_PROXY
 
     elapsed_time = time.time() - last_get_accesskeys_time
-    if not force and elapsed_time <= ACCESS_KEY_REFRESH_INTERVAL_SECONDS:
+    refresh_proxy = await get_current_proxy()
+    if not force and elapsed_time <= ACCESS_KEY_REFRESH_INTERVAL_SECONDS and ACCESS_KEYS_PROXY == refresh_proxy:
         logging.info("LA: Less than 280 seconds have passed, skipping getting keys")
         return
 
     logging.info(f"LA: Starting get new accesskeys")
+    logging.info(f"LA: Accesskeys proxy: {ACCESS_KEYS_PROXY}; current proxy: {refresh_proxy}")
     logging.info(f"LA: Previous accesskeys: {accesskeys}")
     new_accesskeys = []
 
@@ -819,7 +845,8 @@ async def _setAccessURLs(pageid, force=False):
     if new_accesskeys:
         accesskeys = new_accesskeys
         last_get_accesskeys_time = time.time()
-        logging.info(f"LA: New accesskeys: {accesskeys}")
+        ACCESS_KEYS_PROXY = await get_current_proxy()
+        logging.info(f"LA: New accesskeys for proxy {ACCESS_KEYS_PROXY}: {accesskeys}")
     else:
         logging.warning("LA: Unable to get new accesskeys; keeping previous accesskeys")
 
