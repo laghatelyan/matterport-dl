@@ -67,6 +67,12 @@ PROXY_LOCK = asyncio.Lock()
 PROXY_ROUND_COOLDOWN_SECONDS = 20
 PROXY_FAILURE_ROUNDS = 2
 SERVER_ERROR_RETRIES = 5
+PROXY_VALIDATION_URLS = [
+    "https://my.matterport.com/show/?m=PiwF9JXNsrJ",
+    "https://my.matterport.com/show/?m=RzqiFTybqAB",
+    "https://my.matterport.com/show/?m=P9cgFFtBnqC",
+    "https://my.matterport.com/show/?m=eZiZH1WHTj7",
+]
 
 
 dirsMadeCache: dict[str, bool] = {}
@@ -391,6 +397,7 @@ async def request_once(method, url, **kwargs):
         use_proxy_config = proxy_config(used_proxy)
         if use_proxy_config:
             kwargs["proxies"] = use_proxy_config
+    logging.info(f"Selected proxy {used_proxy or 'direct connection'} for {method} {url}")
     async with MAX_TASKS_SEMAPHORE:
         try:
             response = await OUR_SESSION.request(url=url, method=method, **kwargs)
@@ -400,10 +407,31 @@ async def request_once(method, url, **kwargs):
     return response, used_proxy
 
 
+async def proxy_passes_validation(proxy):
+    if not proxy:
+        return True
+
+    for validation_url in PROXY_VALIDATION_URLS:
+        await wait_for_request_slot()
+        try:
+            response, _ = await request_once("GET", validation_url, proxies=proxy_config(proxy))
+        except Exception as err:
+            logging.warning(f"Proxy validation failed through {proxy} for {validation_url}: {err}")
+            continue
+        if response.status_code != 403:
+            logging.info(f"Proxy validation passed through {proxy} for {validation_url} with HTTP {response.status_code}")
+            return True
+        logging.warning(f"Proxy validation received HTTP 403 through {proxy} for {validation_url}")
+
+    logging.warning(f"Proxy validation failed through {proxy}: all validation URLs returned HTTP 403 or failed")
+    return False
+
+
 async def request_with_retry(method, url, **kwargs):
     rate_limit_attempt = 0
     proxy_failure_attempt = 0
     server_error_attempt = 0
+    proxy_validation_attempt = 0
     while True:
         await wait_for_request_slot()
         try:
@@ -437,6 +465,15 @@ async def request_with_retry(method, url, **kwargs):
             await set_rate_limit_cooldown(wait_seconds, url)
             continue
 
+        if response.status_code == 403 and used_proxy and len(PROXY_LIST) > 1:
+            proxy_validation_attempt += 1
+            if not await proxy_passes_validation(used_proxy):
+                await rotate_proxy("HTTP 403 proxy validation", url, used_proxy)
+                if proxy_validation_attempt % len(PROXY_LIST) == 0:
+                    await set_rate_limit_cooldown(PROXY_ROUND_COOLDOWN_SECONDS, url)
+                if proxy_validation_attempt < len(PROXY_LIST) * PROXY_FAILURE_ROUNDS:
+                    continue
+
         if response.status_code in RETRYABLE_SERVER_ERRORS and server_error_attempt < SERVER_ERROR_RETRIES:
             wait_seconds = min(2**server_error_attempt, MAX_BACKOFF_SECONDS)
             server_error_attempt += 1
@@ -446,6 +483,7 @@ async def request_with_retry(method, url, **kwargs):
 
         response.raise_for_status()
         await speed_up_requests()
+        logging.info(f"Request succeeded through {used_proxy or 'direct connection'} for {method} {url}")
         return response
 
 
