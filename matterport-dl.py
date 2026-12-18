@@ -829,7 +829,7 @@ async def _setAccessURLs(pageid, force=False):
     try:
         url_ga = f"https://my.matterport.com/show/?m={pageid}"
         base_page_text = await downloadFileAndGetText("MAIN", True, url_ga, "index.html", always_download=True)
-        match = re.search(r'"(https://cdn-\d*\.matterport\.com/models/[a-z0-9\-_/.]*/)([{}0-9a-z_/<>.]+)(\?t=.*?)"',
+        match = re.search(r'"(https://cdn-\d*\.matterport\.com/models/[a-z0-9\-_/.]*/)([{}0-9a-z_/<>.]+)([?]t=.*?)"',
                           base_page_text.encode("utf-8", errors="ignore").decode("unicode-escape"))
         if match:
             new_accesskeys.append(match.group(3))
@@ -1166,7 +1166,7 @@ async def downloadCapture(pageid):
     # basisTranscoderJs = threeMin.replace("three.min.js", "libs/basis/basis_transcoder.js")
     # webglVendors = [threeMin, dracoWasmWrapper, dracoDecoderWasm, basisTranscoderWasm, basisTranscoderJs]
     
-    match = re.search(r'"(https://cdn-\d*\.matterport\.com/models/[a-z0-9\-_/.]*/)(?:[{}0-9a-z_/<>.~]+)(\?t=.*?)"', base_page_text.encode("utf-8", errors="ignore").decode("unicode-escape"))  # some non-english matterport pages have unicode escapes for even the generic url chars
+    match = re.search(r'"(https://cdn-\d*\.matterport\.com/models/[a-z0-9\-_/.]*/)(?:[{}0-9a-z_/<>.~]+)([?]t=.*?)"', base_page_text.encode("utf-8", errors="ignore").decode("unicode-escape"))  # some non-english matterport pages have unicode escapes for even the generic url chars
     # print(match.group(1), match.group(2))
     if match:
         accessurl = f"{match.group(1)}~/{{filename}}{match.group(2)}"
